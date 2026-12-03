@@ -66,22 +66,54 @@ async function bilibili(req, browser) {
     // 关闭可能遮挡的引导弹窗
     await clickByText(page, ['知道了', '我知道了', '暂不考虑', '不用了']);
     await sleep(500);
-    // 标题
+    // 标题（React 受控输入：用原生 value setter + input 事件，避免 insertText 不生效）
     const title = truncateBytes(req.title || req.fileName || '视频', 80);
-    const titleOk = await page.evaluate('(function(){var e=document.querySelector("input[placeholder*=稿件标题]");if(!e)return false;e.focus();e.select&&e.select();return true;})()');
-    if (titleOk) {
-      await page.send('Input.insertText', { text: title });
-      await page.evaluate('(function(){var e=document.querySelector("input[placeholder*=稿件标题]");if(e){e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));}return true;})()');
-    }
+    const setTitle = async () => page.evaluate('(function(){var e=document.querySelector("input[placeholder*=稿件标题]");if(!e)return false;'
+      + 'var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value").set;'
+      + 's.call(e,' + JSON.stringify(title) + ');'
+      + 'e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}));'
+      + 'return e.value;})()');
+    await setTitle();
+    await sleep(400);
+    // 创作声明（必填，新版下拉）：选「内容无需标注」等任一项即可
+    await page.evaluate('(function(){var e=document.querySelector("input[placeholder*=创作声明]");if(e){e.click();return true;}return false;})()');
+    await sleep(300);
+    await page.evaluate('(function(){var os=Array.from(document.querySelectorAll("li.bcc-option"));'
+      + 'var t=os.find(e=>/无需标注|自制|转载/.test(e.textContent||""));if(t){t.click();return true;}return false;})()');
+    await sleep(300);
+    // 加入合集（B站强制校验「请选择合集」）：选第一个已有合集
+    await page.evaluate('(function(){var e=document.querySelector(".season-enter");if(e)e.click();return true;})()');
+    await sleep(400);
+    await page.evaluate('(function(){var os=Array.from(document.querySelectorAll(".season-select li,.season-select .bcc-option,[class*=season-option]"));'
+      + 'var t=os.find(e=>e.textContent&&e.textContent.trim()&&!/请选择|创建/.test(e.textContent));if(t){t.click();return true;}return false;})()');
+    await sleep(400);
     // 简介（第一个 ql-editor）
     const desc = truncateBytes((req.title || '') + NL + '网盘：' + (req.shareUrl || '') + '  提取码：' + (req.sharePasscode || ''), 300);
     await page.evaluate('(function(){var e=document.querySelector(".ql-editor");if(!e)return false;e.focus();return true;})()');
     await page.send('Input.insertText', { text: desc });
     await sleep(800);
     const useDraft = !!req.draft;
-    const clicked = useDraft
-      ? await clickByText(page, ['存草稿'], { selector: 'span,div,button' })
-      : await clickByText(page, ['立即投稿'], { selector: 'span,div,button' });
+    const clickSubmit = async () => {
+      await setTitle();
+      const text = useDraft ? '存草稿' : '立即投稿';
+      const clicked = await clickByText(page, [text], { selector: 'span,div,button' });
+      if (!clicked) {
+        await page.evaluate('(function(){var ns=Array.from(document.querySelectorAll("span,div,button"));'
+          + 'var e=ns.find(function(x){return (x.innerText||"").trim()===' + JSON.stringify(text) + '&&x.getClientRects().length;});'
+          + 'if(e){e.click();return true;}return false;})()');
+      }
+      return clicked || text;
+    };
+    let clicked = await clickSubmit();
+    // B站本地草稿冲突弹「继续编辑 / 不用了」，点「不用了」丢弃后再投稿
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await sleep(1200);
+      const dismissed = await page.evaluate('(function(){var ns=Array.from(document.querySelectorAll("*"));'
+        + 'var e=ns.find(function(x){return (x.textContent||"").trim()==="不用了"&&x.children.length===0;});'
+        + 'if(e){e.click();return true;}return false;})()');
+      if (dismissed) { await sleep(600); clicked = await clickSubmit() || clicked; }
+      else if (clicked) break;
+    }
     if (!clicked) return { status: 'failed', detail: '未找到投稿按钮（存草稿/立即投稿）' };
     // 等待结果：草稿成功提示 或 稿件投递成功
     const done = await page.waitFor('(function(){var t=document.body.innerText||"";'
